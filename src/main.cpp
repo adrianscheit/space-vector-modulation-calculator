@@ -1,43 +1,118 @@
-#include <cstdint>
-#include <iostream>
-#include <cmath>
+#include "svm/cli.hpp"
+#include "svm/svm.hpp"
+
+#include <exception>
+#include <filesystem>
 #include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
-using namespace std;
-
-const long double angle120 = 120 * M_PI / 180;
-const long double maxAmplitude = (sin(angle120 / 2) - sin(-angle120 / 2));
-
-ofstream csv("result.csv");
-ofstream mapSvmPwm0("result0.c");
-
-void calcForAngle(const long double angle)
+namespace
 {
 
-    const long double
-        v[3] = {sin(angle), sin(angle - angle120), sin(angle + angle120)},
-        vMin = min(v[0], min(v[1], v[2])),
-        vMax = max(v[0], max(v[1], v[2])),
-        center = (vMin + vMax) / 2,
-        svmPwm0 = (v[0] - vMin) / maxAmplitude,
-        svmPwm1 = (vMax - v[0]) / maxAmplitude,
-        svmPwmCenter = (v[0] - center) / maxAmplitude + 0.5;
-
-    csv << angle << ',' << v[0] << ',' << vMin << ',' << vMax << ',' << center << ',' << svmPwm0 << ',' << svmPwm1 << ',' << svmPwmCenter << ',' << svmPwm1 << endl;
-    mapSvmPwm0 << (unsigned int)(uint8_t)round(svmPwm0 * 255) << "," << endl;
+std::string program_name(int argc, char** argv)
+{
+    if (argc > 0 && argv[0] != nullptr && *argv[0] != '\0')
+    {
+        const std::filesystem::path path(argv[0]);
+        const std::string name = path.filename().string();
+        if (!name.empty())
+        {
+            return name;
+        }
+    }
+    return "svm-calculator";
 }
 
-int main()
+template <typename Writer>
+void write_output_file(const std::filesystem::path& path, Writer&& writer)
 {
-    cout << "angle120=" << angle120 << ", maxAmplitude" << maxAmplitude << endl;
-    csv << "angle,sin,vMin,vMax,center,svmPwm0,svmPwm1,svmPwmCenter" << endl;
-    mapSvmPwm0 << "const uint8_t map[] = {";
-
-    for (int i = 0; i < 256; ++i)
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out)
     {
-        calcForAngle(i * 2 * M_PI / 256);
+        throw std::runtime_error("cannot open output file: " + path.string());
     }
-    mapSvmPwm0 << "};" << endl;
+    writer(out);
+    out.close();
+    if (!out)
+    {
+        throw std::runtime_error("failed to write output file: " +
+                                 path.string());
+    }
+}
 
+std::filesystem::path join_output_path(const std::filesystem::path& dir,
+                                       const std::string& file_name)
+{
+    if (dir.empty() || dir == ".")
+    {
+        return std::filesystem::path(file_name);
+    }
+    return dir / file_name;
+}
+
+}  // namespace
+
+int main(int argc, char** argv)
+{
+    using namespace svm;
+
+    const std::string prog = program_name(argc, argv);
+
+    CliOptions options;
+    try
+    {
+        options = parse_args(argc, argv);
+    }
+    catch (const std::exception& error)
+    {
+        std::cerr << "error: " << error.what() << "\n\n";
+        print_usage(std::cerr, prog.c_str());
+        return 2;
+    }
+
+    if (options.show_help)
+    {
+        print_usage(std::cout, prog.c_str());
+        return 0;
+    }
+    if (options.show_version)
+    {
+        std::cout << version_string() << '\n';
+        return 0;
+    }
+
+    try
+    {
+        const std::filesystem::path output_dir(options.output_dir);
+        if (!output_dir.empty() && output_dir != ".")
+        {
+            std::filesystem::create_directories(output_dir);
+        }
+
+        const std::filesystem::path csv_path =
+            join_output_path(output_dir, options.csv_file);
+        const std::filesystem::path c_path =
+            join_output_path(output_dir, options.c_file);
+        const std::vector<Sample> table = compute_table(options.resolution);
+
+        write_output_file(csv_path,
+                          [&](std::ostream& out) { write_csv(out, table); });
+        write_output_file(c_path,
+                          [&](std::ostream& out)
+                          { write_c_table(out, table, options.symbol); });
+
+        std::cout << "Generated " << table.size()
+                  << " samples (maxAmplitude=" << max_amplitude() << ")\n"
+                  << "  CSV: " << csv_path.string() << '\n'
+                  << "  C:   " << c_path.string() << '\n';
+    }
+    catch (const std::exception& error)
+    {
+        std::cerr << "error: " << error.what() << '\n';
+        return 1;
+    }
     return 0;
 }
